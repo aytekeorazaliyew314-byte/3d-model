@@ -11,7 +11,7 @@ cd "${REPO_ROOT}"
 export ATTN_BACKEND="${ATTN_BACKEND:-xformers}"
 export SPCONV_ALGO="${SPCONV_ALGO:-native}"
 
-uvicorn app.server:app --host 0.0.0.0 --port "${PORT}" > "${LOG_FILE}" 2>&1 &
+uvicorn app.server:app --host 0.0.0.0 --port "${PORT}" --no-access-log > "${LOG_FILE}" 2>&1 &
 SERVER_PID=$!
 
 cleanup() {

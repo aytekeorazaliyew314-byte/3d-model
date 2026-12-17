@@ -4,11 +4,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from starlette.background import BackgroundTask
 
 from app.config import MAX_UPLOAD_MB, REPO_ROOT, detect_gpu_info
 from app.engines.base import Base3DEngine, GenerateOptions
+from app.engines.hunyuan3d import get_system_ram_gb
 from app.engines.registry import get_engine, list_engines
 from app.postprocess import postprocess_glb
 from app.storage import EphemeralJobStore
@@ -50,6 +51,11 @@ async def index() -> HTMLResponse:
     return HTMLResponse(STATIC_INDEX.read_text(encoding="utf-8"))
 
 
+@app.get("/favicon.ico")
+async def favicon():
+    return Response(status_code=204)
+
+
 @app.get("/api/health")
 async def health():
     return {"ok": True}
@@ -60,6 +66,7 @@ async def status():
     return {
         "zero_storage": True,
         "gpu": detect_gpu_info(),
+        "ram_gb": get_system_ram_gb(),
         "engines": list_engines(),
         "active_temp_jobs": store.list_active_count(),
     }
