@@ -4,7 +4,7 @@ from PIL import Image
 
 
 def _dilate_foreground(rgb: np.ndarray, mask: np.ndarray, iterations: int = 12) -> np.ndarray:
-    """Propagate foreground RGB colors outward so silhouette-edge vertices never sample black."""
+    """Propagate foreground RGB colors outward so silhouette-edge UVs never sample black."""
     out = rgb.astype(np.float32).copy()
     m = mask.copy()
     for _ in range(iterations):
@@ -35,12 +35,13 @@ def _rasterize_silhouette(u_norm: np.ndarray, v_norm: np.ndarray, grid: int = 64
 def _best_projection_axes(verts: np.ndarray, fg_mask: np.ndarray):
     """Find (u_axis, v_axis, flip_u) with highest 64x64 silhouette IoU against input mask."""
     grid = 64
-    target = np.array(
-        Image.fromarray((fg_mask * 255).astype(np.uint8)).resize((grid, grid), Image.BILINEAR)
-    ) > 64
+    target = (
+        np.array(
+            Image.fromarray((fg_mask * 255).astype(np.uint8)).resize((grid, grid), Image.BILINEAR)
+        )
+        > 64
+    )
 
-    # Candidate orthographic projections: (u_axis, v_axis, flip_u)
-    # Covers Y-up (X, Y) and Z-up (X, Z) + 90-degree front/side rotations
     candidates = [
         (0, 1, False),
         (0, 1, True),
@@ -52,7 +53,6 @@ def _best_projection_axes(verts: np.ndarray, fg_mask: np.ndarray):
         (1, 2, True),
     ]
 
-    # Sample up to 25k vertices for blazing fast IoU scoring
     step = max(1, len(verts) // 25000)
     sample = verts[::step]
 
@@ -81,8 +81,38 @@ def _best_projection_axes(verts: np.ndarray, fg_mask: np.ndarray):
     return best_cfg
 
 
+def _sample_vertex_colors(dilated: np.ndarray, u_norm: np.ndarray, v_norm: np.ndarray) -> np.ndarray:
+    """Bilinearly sample RGBA vertex colors safely from an RGB array."""
+    ch, cw, _ = dilated.shape
+    px = np.clip(u_norm * (cw - 1), 0.0, max(0.0, cw - 1.001))
+    py = np.clip((1.0 - v_norm) * (ch - 1), 0.0, max(0.0, ch - 1.001))
+
+    x_lo = np.floor(px).astype(np.int32)
+    y_lo = np.floor(py).astype(np.int32)
+    x_hi = np.minimum(x_lo + 1, cw - 1)
+    y_hi = np.minimum(y_lo + 1, ch - 1)
+    fx = (px - x_lo)[:, None]
+    fy = (py - y_lo)[:, None]
+
+    c00 = dilated[y_lo, x_lo].astype(np.float32)
+    c10 = dilated[y_lo, x_hi].astype(np.float32)
+    c01 = dilated[y_hi, x_lo].astype(np.float32)
+    c11 = dilated[y_hi, x_hi].astype(np.float32)
+
+    rgb_verts = (
+        c00 * (1.0 - fx) * (1.0 - fy)
+        + c10 * fx * (1.0 - fy)
+        + c01 * (1.0 - fx) * fy
+        + c11 * fx * fy
+    )
+    rgba_verts = np.empty((len(u_norm), 4), dtype=np.uint8)
+    rgba_verts[:, :3] = np.clip(rgb_verts, 0, 255).astype(np.uint8)
+    rgba_verts[:, 3] = 255
+    return rgba_verts
+
+
 def project_image_to_mesh(mesh: trimesh.Trimesh, pil_img: Image.Image) -> trimesh.Trimesh:
-    """Fast (<2s, <50MB RAM) silhouette-aligned image color projection onto mesh vertices."""
+    """Fast (<2s, <50MB RAM) silhouette-aligned UV PBR texture projection for Unity URP & GLB."""
     if isinstance(mesh, trimesh.Scene):
         geoms = [g for g in mesh.geometry.values() if isinstance(g, trimesh.Trimesh)]
         if not geoms:
@@ -94,7 +124,6 @@ def project_image_to_mesh(mesh: trimesh.Trimesh, pil_img: Image.Image) -> trimes
     alpha = arr[..., 3]
     fg_mask = alpha > 20
 
-    # Fallback if image has solid alpha (RGB with uniform border background)
     if np.all(fg_mask):
         rgb_f = arr[..., :3].astype(np.float32)
         bg = rgb_f[0, 0]
@@ -120,34 +149,34 @@ def project_image_to_mesh(mesh: trimesh.Trimesh, pil_img: Image.Image) -> trimes
     v = verts[:, v_ax]
     u_span = max(float(u.max() - u.min()), 1e-6)
     v_span = max(float(v.max() - v.min()), 1e-6)
-    u_norm = (u - float(u.min())) / u_span
+    u_norm = np.clip((u - float(u.min())) / u_span, 0.0, 1.0)
     if flip_u:
         u_norm = 1.0 - u_norm
-    v_norm = (v - float(v.min())) / v_span
+    v_norm = np.clip((v - float(v.min())) / v_span, 0.0, 1.0)
 
-    ch, cw, _ = dilated.shape
-    px = np.clip(u_norm * (cw - 1), 0.0, cw - 1.001)
-    py = np.clip((1.0 - v_norm) * (ch - 1), 0.0, ch - 1.001)
+    # Prefer real UV-mapped PBR PNG texture (renders crisply in Unity URP & <model-viewer>)
+    tex_img = Image.fromarray(dilated, mode="RGB")
+    max_side = max(tex_img.size)
+    if max_side > 1024:
+        scale = 1024.0 / max_side
+        tex_img = tex_img.resize(
+            (max(1, int(tex_img.width * scale)), max(1, int(tex_img.height * scale))),
+            Image.LANCZOS,
+        )
 
-    x_lo = np.floor(px).astype(np.int32)
-    y_lo = np.floor(py).astype(np.int32)
-    fx = (px - x_lo)[:, None]
-    fy = (py - y_lo)[:, None]
+    uv = np.column_stack([u_norm, v_norm]).astype(np.float32)
+    try:
+        from trimesh.visual.material import PBRMaterial
 
-    c00 = dilated[y_lo, x_lo].astype(np.float32)
-    c10 = dilated[y_lo, x_lo + 1].astype(np.float32)
-    c01 = dilated[y_lo + 1, x_lo].astype(np.float32)
-    c11 = dilated[y_lo + 1, x_lo + 1].astype(np.float32)
+        mat = PBRMaterial(
+            name="ProjectedAlbedo",
+            baseColorTexture=tex_img,
+            roughnessFactor=0.82,
+            metallicFactor=0.0,
+        )
+        mesh.visual = trimesh.visual.TextureVisuals(uv=uv, material=mat)
+    except Exception:
+        rgba_verts = _sample_vertex_colors(dilated, u_norm, v_norm)
+        mesh.visual = trimesh.visual.ColorVisuals(mesh=mesh, vertex_colors=rgba_verts)
 
-    rgb_verts = (
-        c00 * (1.0 - fx) * (1.0 - fy)
-        + c10 * fx * (1.0 - fy)
-        + c01 * (1.0 - fx) * fy
-        + c11 * fx * fy
-    )
-    rgba_verts = np.empty((len(verts), 4), dtype=np.uint8)
-    rgba_verts[:, :3] = np.clip(rgb_verts, 0, 255).astype(np.uint8)
-    rgba_verts[:, 3] = 255
-
-    mesh.visual = trimesh.visual.ColorVisuals(mesh=mesh, vertex_colors=rgba_verts)
     return mesh

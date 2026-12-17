@@ -22,7 +22,7 @@ def postprocess_glb(
 
             if normalize_height and normalize_height > 0 and height > 1e-5:
                 scale = normalize_height / height
-                scene_or_mesh.apply_scale(scale)
+                scene_or_mesh.apply_transform(trimesh.transformations.scale_matrix(scale))
                 bounds = scene_or_mesh.bounds
                 min_pt, max_pt = bounds[0], bounds[1]
 
@@ -30,7 +30,9 @@ def postprocess_glb(
                 cx = float((min_pt[0] + max_pt[0]) * 0.5)
                 cz = float((min_pt[2] + max_pt[2]) * 0.5)
                 min_y = float(min_pt[1])
-                scene_or_mesh.apply_translation([-cx, -min_y, -cz])
+                scene_or_mesh.apply_transform(
+                    trimesh.transformations.translation_matrix([-cx, -min_y, -cz])
+                )
 
         if target_faces and target_faces > 0:
             for geom_name, geom in list(scene_or_mesh.geometry.items()):

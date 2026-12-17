@@ -15,7 +15,7 @@ python -c "import fastapi, uvicorn, multipart, PIL, numpy, trimesh, rembg, huggi
 
 pin_hf_stack() {
   # Pin transformers 4.46.3 (transformers>=5.0 breaks Dinov2 SingleImageEncoder state_dict keys)
-  python -m pip install -q --force-reinstall "transformers==4.46.3" "diffusers==0.31.0" "huggingface-hub>=0.25.0,<1.0" "tokenizers<0.21" || exit 1
+  python -m pip install -q "transformers==4.46.3" "diffusers==0.31.0" "huggingface-hub>=0.25.0,<1.0" "tokenizers<0.21" || exit 1
 }
 
 install_hunyuan() {
