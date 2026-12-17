@@ -142,34 +142,16 @@ class EphemeralJobStore:
         now = time.time()
         expired_ids = []
         with self._lock:
-            active_ids = set(self._jobs.keys())
             for jid, rec in self._jobs.items():
-                # Never expire active jobs while downloading/generating
-                if rec.status in ("queued", "running"):
-                    continue
+                # Never expire queued, running, or ready jobs by time;
+                # ready models stay until explicitly downloaded or deleted.
                 if rec.status == "error" and rec.finished_at is not None:
                     if now - rec.finished_at > 300:
-                        expired_ids.append(jid)
-                elif rec.status == "ready" and rec.finished_at is not None:
-                    ready_ttl = max(self.ttl_seconds, 1800)
-                    if now - rec.finished_at > ready_ttl:
                         expired_ids.append(jid)
         removed = 0
         for jid in expired_ids:
             if self.delete_job(jid):
                 removed += 1
-
-        # Clean orphaned folders left on disk outside active memory registry
-        if self.root_dir.exists():
-            for child in self.root_dir.iterdir():
-                if child.is_dir() and child.name not in active_ids:
-                    try:
-                        age = now - child.stat().st_mtime
-                        if age > max(self.ttl_seconds, 1800):
-                            shutil.rmtree(child, ignore_errors=True)
-                            removed += 1
-                    except OSError:
-                        pass
         return removed
 
     def list_active_count(self) -> int:
