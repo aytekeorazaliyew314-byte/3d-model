@@ -18,7 +18,12 @@ class JobRecord:
     upload_path: Optional[Path] = None
     glb_path: Optional[Path] = None
     engine: str = ""
-    status: str = "created"
+    status: str = "queued"
+    stage: str = "queued"
+    message: str = ""
+    error: Optional[str] = None
+    duration_sec: float = 0.0
+    file_size_kb: float = 0.0
 
 
 class EphemeralJobStore:
@@ -40,6 +45,37 @@ class EphemeralJobStore:
             self._jobs[job_id] = record
         return record
 
+    def get_job(self, job_id: str) -> Optional[JobRecord]:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def update_job(
+        self,
+        job_id: str,
+        status: Optional[str] = None,
+        stage: Optional[str] = None,
+        message: Optional[str] = None,
+        error: Optional[str] = None,
+        duration_sec: Optional[float] = None,
+        file_size_kb: Optional[float] = None,
+    ) -> None:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if not rec:
+                return
+            if status is not None:
+                rec.status = status
+            if stage is not None:
+                rec.stage = stage
+            if message is not None:
+                rec.message = message
+            if error is not None:
+                rec.error = error
+            if duration_sec is not None:
+                rec.duration_sec = duration_sec
+            if file_size_kb is not None:
+                rec.file_size_kb = file_size_kb
+
     def save_upload(self, job_id: str, filename: str, data: bytes) -> Path:
         safe_name = os.path.basename(filename or "input.png")
         ext = Path(safe_name).suffix.lower() or ".png"
@@ -50,7 +86,7 @@ class EphemeralJobStore:
             target = rec.job_dir / f"input{ext}"
             target.write_bytes(data)
             rec.upload_path = target
-            rec.status = "uploaded"
+            rec.status = "queued"
             return target
 
     def delete_upload(self, job_id: str) -> None:
@@ -66,12 +102,21 @@ class EphemeralJobStore:
         except OSError:
             pass
 
+    def clean_job_files(self, job_id: str) -> None:
+        """Delete temporary files on disk while keeping error metadata briefly for polling."""
+        self.delete_upload(job_id)
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            job_dir = rec.job_dir if rec else (self.root_dir / job_id)
+        shutil.rmtree(job_dir, ignore_errors=True)
+
     def register_glb(self, job_id: str, glb_path: Path) -> None:
         with self._lock:
             rec = self._jobs.get(job_id)
             if rec:
                 rec.glb_path = glb_path
                 rec.status = "ready"
+                rec.stage = "ready"
 
     def get_glb_path(self, job_id: str) -> Optional[Path]:
         with self._lock:
@@ -93,14 +138,14 @@ class EphemeralJobStore:
         expired_ids = []
         with self._lock:
             for jid, rec in self._jobs.items():
-                if now - rec.created_at > self.ttl_seconds:
+                ttl = 120 if rec.status == "error" else self.ttl_seconds
+                if now - rec.created_at > ttl:
                     expired_ids.append(jid)
         removed = 0
         for jid in expired_ids:
             if self.delete_job(jid):
                 removed += 1
 
-        # Clean orphaned folders left on disk outside memory registry
         if self.root_dir.exists():
             for child in self.root_dir.iterdir():
                 if child.is_dir():

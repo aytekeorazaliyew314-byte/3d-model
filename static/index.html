@@ -269,7 +269,16 @@
         unity: "Unity (1.78m)",
         res: "Текстура",
         gen: "3. ⚡ 3D Модель жасау (.GLB)",
-        genWait: "⏳ 3D модель жасалуда (30–90 сек)...",
+        genWait: "⏳ 3D модель жасалуда...",
+        stages: {
+          queued: "Кезекке қойылды...",
+          starting: "Нейрожелі іске қосылуда...",
+          remove_bg: "Фон тазалануда...",
+          loading_model: "Модель салмақтары жүктелуде (алғашқы рет 2–5 мин, кейін 30–90 сек)...",
+          generating_shape: "3D пішін жасалуда...",
+          generating_texture: "PBR текстура боялуда...",
+          postprocess: "Unity масштабына туралануда..."
+        },
         previewTitle: "3D Алдын ала қарау (360°)",
         download: "⬇ Жүктеп алу (.glb) — сосын өшіру",
         del: "🗑 Өшіру",
@@ -292,7 +301,16 @@
         unity: "Unity (1.78m)",
         res: "Текстура",
         gen: "3. ⚡ Создать 3D модель (.GLB)",
-        genWait: "⏳ Генерация 3D модели (30–90 сек)...",
+        genWait: "⏳ Генерация 3D модели...",
+        stages: {
+          queued: "В очереди...",
+          starting: "Запуск нейросети...",
+          remove_bg: "Удаление фона...",
+          loading_model: "Загрузка весов модели (первый раз 2–5 мин, далее 30–90 сек)...",
+          generating_shape: "Генерация 3D формы...",
+          generating_texture: "Синтез PBR текстур...",
+          postprocess: "Выравнивание для Unity..."
+        },
         previewTitle: "3D Предпросмотр (360°)",
         download: "⬇ Скачать (.glb) — затем удалить",
         del: "🗑 Удалить",
@@ -315,7 +333,16 @@
         unity: "Unity (1.78m)",
         res: "Tex Size",
         gen: "3. ⚡ Generate 3D Model (.GLB)",
-        genWait: "⏳ Generating 3D model (30–90s)...",
+        genWait: "⏳ Generating 3D model...",
+        stages: {
+          queued: "Queued...",
+          starting: "Starting AI engine...",
+          remove_bg: "Removing background...",
+          loading_model: "Downloading / loading model weights (first run 2–5 min, then 30–90s)...",
+          generating_shape: "Generating 3D geometry...",
+          generating_texture: "Synthesizing PBR textures...",
+          postprocess: "Normalizing for Unity..."
+        },
         previewTitle: "3D Preview (360°)",
         download: "⬇ Download (.glb) — Then Auto-Delete",
         del: "🗑 Delete",
@@ -450,6 +477,13 @@
       handleFile(e.dataTransfer.files[0]);
     });
 
+    function formatTimer(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      const mm = String(Math.floor(s / 60)).padStart(2, "0");
+      const ss = String(s % 60).padStart(2, "0");
+      return `${mm}:${ss}`;
+    }
+
     btnGenerate.addEventListener("click", async () => {
       if (!selectedFile) return;
       const t = I18N[lang];
@@ -457,7 +491,7 @@
       btnDownload.disabled = true;
       btnDelete.disabled = true;
       btnGenerate.textContent = t.genWait;
-      setStatus(t.genWait);
+      setStatus(`${t.genWait} (00:00)`);
 
       const form = new FormData();
       form.append("file", selectedFile);
@@ -468,21 +502,54 @@
       form.append("texture_size", document.getElementById("optRes").value);
       form.append("seed", document.getElementById("optSeed").value);
 
+      const tStart = Date.now();
+      let activeStage = "queued";
+      let timerId = null;
+
       try {
         const res = await fetch(apiUrl("api/generate"), { method: "POST", body: form });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Generation failed");
+        const startData = await res.json();
+        if (!res.ok) throw new Error(startData.detail || "Generation failed");
 
-        currentJob = data;
-        viewer.src = apiUrl(data.preview_url);
-        btnDownload.disabled = false;
-        btnDelete.disabled = false;
-        setStatus(t.readyStatus(data.duration_sec, data.file_size_kb), "ok");
+        const renderProgress = () => {
+          const tt = I18N[lang];
+          const stageTxt = (tt.stages && tt.stages[activeStage]) || tt.genWait;
+          const elapsed = (Date.now() - tStart) / 1000;
+          setStatus(`⏳ [${formatTimer(elapsed)}] ${stageTxt}`);
+        };
+        renderProgress();
+        timerId = setInterval(renderProgress, 1000);
+
+        const pollUrl = apiUrl(startData.poll_url || `api/job/${startData.job_id}`);
+        while (true) {
+          await new Promise(r => setTimeout(r, 2000));
+          const pRes = await fetch(pollUrl);
+          if (!pRes.ok) {
+            const errBody = await pRes.json().catch(() => ({}));
+            throw new Error(errBody.detail || `Status check failed (${pRes.status})`);
+          }
+          const job = await pRes.json();
+          if (job.stage) activeStage = job.stage;
+          renderProgress();
+
+          if (job.status === "ready") {
+            currentJob = job;
+            viewer.src = apiUrl(job.preview_url);
+            btnDownload.disabled = false;
+            btnDelete.disabled = false;
+            setStatus(I18N[lang].readyStatus(job.duration_sec, job.file_size_kb), "ok");
+            break;
+          }
+          if (job.status === "error") {
+            throw new Error(job.error || job.message || "Generation failed");
+          }
+        }
       } catch (err) {
         setStatus("❌ " + err.message, "err");
       } finally {
+        if (timerId) clearInterval(timerId);
         btnGenerate.disabled = false;
-        btnGenerate.textContent = t.gen;
+        btnGenerate.textContent = I18N[lang].gen;
       }
     });
 

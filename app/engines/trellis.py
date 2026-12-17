@@ -3,7 +3,13 @@ import sys
 from pathlib import Path
 
 from app.config import ENGINES_ROOT
-from app.engines.base import Base3DEngine, GenerateOptions, clear_vram, remove_background
+from app.engines.base import (
+    Base3DEngine,
+    GenerateOptions,
+    ProgressCallback,
+    clear_vram,
+    remove_background,
+)
 
 
 class TrellisEngine(Base3DEngine):
@@ -23,7 +29,13 @@ class TrellisEngine(Base3DEngine):
     def is_installed(self) -> bool:
         return (self.repo_dir / "trellis").exists()
 
-    def generate(self, image_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
+    def generate(
+        self,
+        image_path: Path,
+        out_glb_path: Path,
+        options: GenerateOptions,
+        progress_cb: ProgressCallback = None,
+    ) -> Path:
         if not self.is_installed():
             raise RuntimeError(
                 "Microsoft TRELLIS is not installed. Run: bash scripts/setup_engines.sh trellis"
@@ -47,15 +59,23 @@ class TrellisEngine(Base3DEngine):
 
         proc_img_path = image_path
         if options.remove_bg:
+            if progress_cb:
+                progress_cb("remove_bg", "Removing image background...")
             proc_img_path = out_glb_path.parent / "_clean_input.png"
             remove_background(image_path, proc_img_path)
 
         pil_img = Image.open(proc_img_path).convert("RGBA")
 
+        if progress_cb:
+            progress_cb("loading_model", "Downloading / loading Microsoft TRELLIS...")
         pipeline = TrellisImageTo3DPipeline.from_pretrained("microsoft/TRELLIS-image-large")
         pipeline.cuda()
 
+        if progress_cb:
+            progress_cb("generating_shape", "Generating 3D structure & textures...")
         outputs = pipeline.run(pil_img, seed=options.seed)
+        if progress_cb:
+            progress_cb("generating_texture", "Baking PBR GLB mesh...")
         glb = postprocessing_utils.to_glb(
             outputs["gaussian"][0],
             outputs["mesh"][0],

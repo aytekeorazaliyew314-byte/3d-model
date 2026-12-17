@@ -3,7 +3,19 @@ import sys
 from pathlib import Path
 
 from app.config import ENGINES_ROOT
-from app.engines.base import Base3DEngine, GenerateOptions, clear_vram, remove_background
+from app.engines.base import (
+    Base3DEngine,
+    GenerateOptions,
+    ProgressCallback,
+    clear_vram,
+    remove_background,
+)
+
+
+def _emit(cb: ProgressCallback, stage: str, msg: str) -> None:
+    print(f"[Hunyuan3D] {stage}: {msg}", flush=True)
+    if cb is not None:
+        cb(stage, msg)
 
 
 class Hunyuan3DEngine(Base3DEngine):
@@ -34,7 +46,13 @@ class Hunyuan3DEngine(Base3DEngine):
             pass
         return 0.0
 
-    def generate(self, image_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
+    def generate(
+        self,
+        image_path: Path,
+        out_glb_path: Path,
+        options: GenerateOptions,
+        progress_cb: ProgressCallback = None,
+    ) -> Path:
         if not self.is_installed():
             raise RuntimeError(
                 "Hunyuan3D is not installed. Run: bash scripts/setup_engines.sh hunyuan"
@@ -42,14 +60,21 @@ class Hunyuan3DEngine(Base3DEngine):
 
         proc_img_path = image_path
         if options.remove_bg:
+            _emit(progress_cb, "remove_bg", "Removing image background...")
             proc_img_path = out_glb_path.parent / "_clean_input.png"
             remove_background(image_path, proc_img_path)
 
         if (self.repo_v2 / "hy3dgen").exists():
-            return self._generate_v2(proc_img_path, out_glb_path, options)
-        return self._generate_v21(proc_img_path, out_glb_path, options)
+            return self._generate_v2(proc_img_path, out_glb_path, options, progress_cb)
+        return self._generate_v21(proc_img_path, out_glb_path, options, progress_cb)
 
-    def _generate_v2(self, proc_img_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
+    def _generate_v2(
+        self,
+        proc_img_path: Path,
+        out_glb_path: Path,
+        options: GenerateOptions,
+        progress_cb: ProgressCallback = None,
+    ) -> Path:
         import torch
         from PIL import Image
 
@@ -61,7 +86,11 @@ class Hunyuan3DEngine(Base3DEngine):
         vram_gb = self._get_vram_gb()
         pil_img = Image.open(proc_img_path).convert("RGBA")
 
-        # Use Hunyuan3D-2mini on <=17 GB GPUs (e.g. Colab T4 15 GB) to prevent OOM
+        _emit(
+            progress_cb,
+            "loading_model",
+            "Downloading / loading Hunyuan3D shape model (first run takes 2-5 min)...",
+        )
         if vram_gb <= 17.0:
             shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
                 "tencent/Hunyuan3D-2mini",
@@ -74,12 +103,22 @@ class Hunyuan3DEngine(Base3DEngine):
                 torch_dtype=torch.float16,
             )
 
-        mesh = shape_pipe(image=pil_img)[0]
+        _emit(progress_cb, "generating_shape", "Generating 3D geometry mesh...")
+        try:
+            mesh = shape_pipe(image=pil_img, num_inference_steps=20)[0]
+        except TypeError:
+            mesh = shape_pipe(image=pil_img)[0]
+
         del shape_pipe
         clear_vram()
 
         if options.enable_texture:
             try:
+                _emit(
+                    progress_cb,
+                    "generating_texture",
+                    "Downloading / painting PBR textures...",
+                )
                 if torch.cuda.device_count() > 1:
                     torch.cuda.set_device(1)
                 from hy3dgen.texgen import Hunyuan3DPaintPipeline
@@ -89,7 +128,10 @@ class Hunyuan3DEngine(Base3DEngine):
                 del paint_pipe
                 clear_vram()
             except Exception as tex_err:
-                print(f"[Hunyuan3D] Texture paint skipped (falling back to clean geometry): {tex_err}")
+                print(
+                    f"[Hunyuan3D] Texture paint skipped (falling back to clean geometry): {tex_err}",
+                    flush=True,
+                )
             finally:
                 if torch.cuda.is_available() and torch.cuda.device_count() > 1:
                     torch.cuda.set_device(0)
@@ -97,7 +139,13 @@ class Hunyuan3DEngine(Base3DEngine):
         mesh.export(str(out_glb_path))
         return out_glb_path
 
-    def _generate_v21(self, proc_img_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
+    def _generate_v21(
+        self,
+        proc_img_path: Path,
+        out_glb_path: Path,
+        options: GenerateOptions,
+        progress_cb: ProgressCallback = None,
+    ) -> Path:
         import torch
         from PIL import Image
 
@@ -117,11 +165,13 @@ class Hunyuan3DEngine(Base3DEngine):
         from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
 
         pil_img = Image.open(proc_img_path).convert("RGBA")
+        _emit(progress_cb, "loading_model", "Loading Hunyuan3D-2.1 shape model...")
         shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
             "tencent/Hunyuan3D-2.1",
             torch_dtype=torch.float16,
         )
         raw_shape_path = out_glb_path.parent / "_shape_only.glb"
+        _emit(progress_cb, "generating_shape", "Generating 3D geometry mesh...")
         mesh = shape_pipe(image=pil_img)[0]
         mesh.export(str(raw_shape_path))
 
@@ -134,6 +184,7 @@ class Hunyuan3DEngine(Base3DEngine):
 
         prev_cwd = os.getcwd()
         try:
+            _emit(progress_cb, "generating_texture", "Synthesizing PBR textures...")
             os.chdir(str(self.repo_v21))
             if torch.cuda.device_count() > 1:
                 torch.cuda.set_device(1)
@@ -159,7 +210,10 @@ class Hunyuan3DEngine(Base3DEngine):
             del paint_pipe
             clear_vram()
         except Exception as tex_err:
-            print(f"[Hunyuan3D-2.1] Texture paint skipped (falling back to shape GLB): {tex_err}")
+            print(
+                f"[Hunyuan3D-2.1] Texture paint skipped (falling back to shape GLB): {tex_err}",
+                flush=True,
+            )
             if raw_shape_path.exists():
                 raw_shape_path.replace(out_glb_path)
         finally:

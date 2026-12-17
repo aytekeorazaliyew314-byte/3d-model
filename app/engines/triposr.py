@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from app.config import ENGINES_ROOT
-from app.engines.base import Base3DEngine, GenerateOptions, clear_vram
+from app.engines.base import Base3DEngine, GenerateOptions, ProgressCallback, clear_vram
 
 
 class TripoSREngine(Base3DEngine):
@@ -24,11 +24,20 @@ class TripoSREngine(Base3DEngine):
     def is_installed(self) -> bool:
         return (self.repo_dir / "run.py").exists() and (self.repo_dir / "tsr").exists()
 
-    def generate(self, image_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
+    def generate(
+        self,
+        image_path: Path,
+        out_glb_path: Path,
+        options: GenerateOptions,
+        progress_cb: ProgressCallback = None,
+    ) -> Path:
         if not self.is_installed():
             raise RuntimeError(
                 "TripoSR is not installed. Run: bash scripts/setup_engines.sh triposr"
             )
+
+        if progress_cb:
+            progress_cb("generating_shape", "Running TripoSR fast 3D generation...")
 
         out_dir = out_glb_path.parent / "_tsr_out"
         out_dir.mkdir(parents=True, exist_ok=True)

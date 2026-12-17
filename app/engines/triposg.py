@@ -4,7 +4,13 @@ import sys
 from pathlib import Path
 
 from app.config import ENGINES_ROOT
-from app.engines.base import Base3DEngine, GenerateOptions, clear_vram, remove_background
+from app.engines.base import (
+    Base3DEngine,
+    GenerateOptions,
+    ProgressCallback,
+    clear_vram,
+    remove_background,
+)
 
 
 class TripoSGEngine(Base3DEngine):
@@ -26,7 +32,13 @@ class TripoSGEngine(Base3DEngine):
             self.repo_dir / "triposg"
         ).exists()
 
-    def generate(self, image_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
+    def generate(
+        self,
+        image_path: Path,
+        out_glb_path: Path,
+        options: GenerateOptions,
+        progress_cb: ProgressCallback = None,
+    ) -> Path:
         if not self.is_installed():
             raise RuntimeError(
                 "TripoSG is not installed. Run: bash scripts/setup_engines.sh triposg"
@@ -34,8 +46,13 @@ class TripoSGEngine(Base3DEngine):
 
         proc_img_path = image_path
         if options.remove_bg:
+            if progress_cb:
+                progress_cb("remove_bg", "Removing image background...")
             proc_img_path = out_glb_path.parent / "_clean_input.png"
             remove_background(image_path, proc_img_path)
+
+        if progress_cb:
+            progress_cb("generating_shape", "Running TripoSG 3D geometry generation...")
 
         infer_script = self.repo_dir / "scripts" / "inference_triposg.py"
         cmd = [

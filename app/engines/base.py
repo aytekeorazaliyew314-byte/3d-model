@@ -2,8 +2,10 @@ import gc
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
+from typing import Callable, Dict, Optional
 from PIL import Image
+
+ProgressCallback = Optional[Callable[[str, str], None]]
 
 
 @dataclass
@@ -54,7 +56,13 @@ class Base3DEngine(ABC):
         """Return True if this engine's source repository or package is available."""
 
     @abstractmethod
-    def generate(self, image_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
+    def generate(
+        self,
+        image_path: Path,
+        out_glb_path: Path,
+        options: GenerateOptions,
+        progress_cb: ProgressCallback = None,
+    ) -> Path:
         """Run Image-to-3D inference and write a .glb mesh to out_glb_path."""
 
     def info(self) -> Dict[str, object]:

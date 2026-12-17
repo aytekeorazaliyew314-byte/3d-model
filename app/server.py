@@ -1,18 +1,21 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 
 from app.config import MAX_UPLOAD_MB, REPO_ROOT, detect_gpu_info
-from app.engines.base import GenerateOptions
+from app.engines.base import Base3DEngine, GenerateOptions
 from app.engines.registry import get_engine, list_engines
 from app.postprocess import postprocess_glb
 from app.storage import EphemeralJobStore
 
 store = EphemeralJobStore()
+_gpu_lock = asyncio.Lock()
+_background_tasks: set[asyncio.Task] = set()
 STATIC_INDEX = REPO_ROOT / "static" / "index.html"
 
 
@@ -35,7 +38,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="3D Model Studio (Zero-Storage)",
     description="Personal multi-engine Image-to-3D GLB generator with auto-delete after download.",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -62,7 +65,65 @@ async def status():
     }
 
 
-@app.post("/api/generate")
+async def _run_generation_job(
+    job_id: str,
+    eng: Base3DEngine,
+    upload_path: Path,
+    raw_glb: Path,
+    final_glb: Path,
+    options: GenerateOptions,
+    normalize_unity: bool,
+) -> None:
+    def progress_cb(stage: str, message: str) -> None:
+        store.update_job(job_id, status="running", stage=stage, message=message)
+
+    t0 = time.time()
+    try:
+        store.update_job(job_id, status="queued", stage="queued", message="Waiting for GPU...")
+        async with _gpu_lock:
+            store.update_job(job_id, status="running", stage="starting", message="Starting AI engine...")
+            await asyncio.to_thread(eng.generate, upload_path, raw_glb, options, progress_cb)
+            # Immediately erase source image after inference
+            store.delete_upload(job_id)
+
+            if normalize_unity:
+                store.update_job(job_id, stage="postprocess", message="Normalizing scale for Unity...")
+                await asyncio.to_thread(postprocess_glb, raw_glb, final_glb, 1.78, True, 0)
+                if raw_glb.exists():
+                    raw_glb.unlink(missing_ok=True)
+            else:
+                raw_glb.replace(final_glb)
+
+            clean_tmp = final_glb.parent / "_clean_input.png"
+            if clean_tmp.exists():
+                clean_tmp.unlink(missing_ok=True)
+
+            elapsed = round(time.time() - t0, 2)
+            size_kb = round(final_glb.stat().st_size / 1024.0, 1)
+            store.register_glb(job_id, final_glb)
+            store.update_job(
+                job_id,
+                status="ready",
+                stage="ready",
+                message="Done",
+                duration_sec=elapsed,
+                file_size_kb=size_kb,
+            )
+            print(f"[Studio] Job {job_id[:8]} READY in {elapsed}s ({size_kb} KB)", flush=True)
+    except Exception as exc:
+        print(f"[Studio] Job {job_id[:8]} ERROR: {exc}", flush=True)
+        store.clean_job_files(job_id)
+        store.update_job(
+            job_id,
+            status="error",
+            stage="error",
+            message=str(exc),
+            error=str(exc),
+            duration_sec=round(time.time() - t0, 2),
+        )
+
+
+@app.post("/api/generate", status_code=202)
 async def generate(
     file: UploadFile = File(...),
     engine: str = Form("hunyuan3d"),
@@ -99,39 +160,44 @@ async def generate(
         seed=seed,
     )
 
-    t0 = time.time()
-    try:
-        await asyncio.to_thread(eng.generate, upload_path, raw_glb, options)
-        # Immediately erase source image after generation
-        store.delete_upload(job.job_id)
+    task = asyncio.create_task(
+        _run_generation_job(job.job_id, eng, upload_path, raw_glb, final_glb, options, normalize_unity)
+    )
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
-        if normalize_unity:
-            await asyncio.to_thread(postprocess_glb, raw_glb, final_glb, 1.78, True, 0)
-            if raw_glb.exists():
-                raw_glb.unlink(missing_ok=True)
-        else:
-            raw_glb.replace(final_glb)
+    return JSONResponse(
+        status_code=202,
+        content={
+            "job_id": job.job_id,
+            "engine": engine,
+            "status": "queued",
+            "poll_url": f"api/job/{job.job_id}",
+        },
+    )
 
-        clean_tmp = job.job_dir / "_clean_input.png"
-        if clean_tmp.exists():
-            clean_tmp.unlink(missing_ok=True)
 
-        store.register_glb(job.job_id, final_glb)
-    except Exception as exc:
-        store.delete_job(job.job_id)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+@app.get("/api/job/{job_id}")
+async def get_job_status(job_id: str):
+    rec = store.get_job(job_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Job expired or deleted")
 
-    elapsed = round(time.time() - t0, 2)
-    size_kb = round(final_glb.stat().st_size / 1024.0, 1)
-    return {
-        "job_id": job.job_id,
-        "engine": engine,
-        "preview_url": f"api/preview/{job.job_id}",
-        "download_url": f"api/download/{job.job_id}",
-        "file_size_kb": size_kb,
-        "duration_sec": elapsed,
-        "input_deleted": True,
+    elapsed = round(time.time() - rec.created_at, 1)
+    payload = {
+        "job_id": rec.job_id,
+        "status": rec.status,
+        "stage": rec.stage,
+        "message": rec.message,
+        "error": rec.error,
+        "elapsed_sec": elapsed,
+        "duration_sec": rec.duration_sec,
+        "file_size_kb": rec.file_size_kb,
     }
+    if rec.status == "ready":
+        payload["preview_url"] = f"api/preview/{rec.job_id}"
+        payload["download_url"] = f"api/download/{rec.job_id}"
+    return payload
 
 
 @app.get("/api/preview/{job_id}")
