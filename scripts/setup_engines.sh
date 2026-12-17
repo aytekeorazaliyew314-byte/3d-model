@@ -54,7 +54,7 @@ install_triposg() {
     git clone --depth 1 https://github.com/VAST-AI-Research/TripoSG.git "${ENGINES_DIR}/TripoSG"
   fi
   python -m pip install -q -r "${ENGINES_DIR}/TripoSG/requirements.txt" || true
-  python -m pip install -q "transformers==4.46.3" "huggingface-hub>=0.25.0,<1.0" "tokenizers<0.21"
+  python -m pip install -q "transformers==4.46.3" "diffusers==0.31.0" "huggingface-hub>=0.25.0,<1.0" "tokenizers<0.21" || exit 1
   echo ">>> TripoSG ready."
 }
 

@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -39,17 +40,24 @@ class TripoSGEngine(Base3DEngine):
         infer_script = self.repo_dir / "scripts" / "inference_triposg.py"
         cmd = [
             sys.executable,
-            str(infer_script),
+            "-m",
+            "scripts.inference_triposg",
             "--image-input",
             str(proc_img_path),
             "--output-path",
             str(out_glb_path),
-            "--seed",
-            str(options.seed),
         ]
+        if infer_script.exists() and "--seed" in infer_script.read_text(encoding="utf-8", errors="ignore"):
+            cmd.extend(["--seed", str(options.seed)])
+
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(self.repo_dir) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        }
         res = subprocess.run(
             cmd,
             cwd=str(self.repo_dir),
+            env=env,
             capture_output=True,
             text=True,
             check=False,

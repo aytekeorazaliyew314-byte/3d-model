@@ -1,9 +1,10 @@
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 from app.config import ENGINES_ROOT
-from app.engines.base import Base3DEngine, GenerateOptions, clear_vram, remove_background
+from app.engines.base import Base3DEngine, GenerateOptions, clear_vram
 
 
 class TripoSREngine(Base3DEngine):
@@ -29,29 +30,30 @@ class TripoSREngine(Base3DEngine):
                 "TripoSR is not installed. Run: bash scripts/setup_engines.sh triposr"
             )
 
-        proc_img_path = image_path
-        if options.remove_bg:
-            proc_img_path = out_glb_path.parent / "_clean_input.png"
-            remove_background(image_path, proc_img_path)
-
         out_dir = out_glb_path.parent / "_tsr_out"
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
             sys.executable,
             str(self.repo_dir / "run.py"),
-            str(proc_img_path),
+            str(image_path),
             "--output-dir",
             str(out_dir),
             "--model-save-format",
             "glb",
-            "--no-remove-bg" if options.remove_bg else "--mc-resolution",
+            "--mc-resolution",
+            "256",
         ]
         if not options.remove_bg:
-            cmd.append("256")
+            cmd.append("--no-remove-bg")
 
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(self.repo_dir) + os.pathsep + os.environ.get("PYTHONPATH", ""),
+        }
         res = subprocess.run(
             cmd,
             cwd=str(self.repo_dir),
+            env=env,
             capture_output=True,
             text=True,
             check=False,
