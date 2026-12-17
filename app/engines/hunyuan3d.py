@@ -192,13 +192,33 @@ class Hunyuan3DEngine(Base3DEngine):
                     _emit(
                         progress_cb,
                         "generating_texture",
-                        "Downloading / painting PBR textures...",
+                        "Cleaning mesh & downloading / painting 6-view PBR textures...",
                     )
-                    if torch.cuda.device_count() > 1:
-                        torch.cuda.set_device(1)
+                    try:
+                        from hy3dgen.shapegen import (
+                            DegenerateFaceRemover,
+                            FaceReducer,
+                            FloaterRemover,
+                        )
+
+                        mesh = FloaterRemover()(mesh)
+                        mesh = DegenerateFaceRemover()(mesh)
+                        try:
+                            mesh = FaceReducer()(mesh, max_facenum=40000)
+                        except TypeError:
+                            mesh = FaceReducer()(mesh)
+                        print(
+                            f"[Hunyuan3D] Reduced mesh faces to {len(mesh.faces)} before PBR paint",
+                            flush=True,
+                        )
+                    except Exception as red_err:
+                        print(f"[Hunyuan3D] Mesh reducer skipped: {red_err}", flush=True)
+
                     from hy3dgen.texgen import Hunyuan3DPaintPipeline
 
                     paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
+                    if hasattr(paint_pipe, "enable_model_cpu_offload"):
+                        paint_pipe.enable_model_cpu_offload()
                     mesh = paint_pipe(mesh, image=pil_img)
                     del paint_pipe
                     clear_vram()
@@ -210,9 +230,6 @@ class Hunyuan3DEngine(Base3DEngine):
                         flush=True,
                     )
                     mesh = project_image_to_mesh(mesh, pil_img)
-                finally:
-                    if torch.cuda.is_available() and torch.cuda.device_count() > 1:
-                        torch.cuda.set_device(0)
 
         mesh.export(str(out_glb_path))
         return out_glb_path

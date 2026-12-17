@@ -28,12 +28,14 @@ install_hunyuan() {
   pin_hf_stack
   (cd "${ENGINES_DIR}/Hunyuan3D-2" && python -m pip install -q --no-deps -e .) || true
 
+  export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-7.5;8.0;8.6;8.9}"
   if [ -d "${ENGINES_DIR}/Hunyuan3D-2/hy3dgen/texgen/custom_rasterizer" ]; then
     (cd "${ENGINES_DIR}/Hunyuan3D-2/hy3dgen/texgen/custom_rasterizer" && python -m pip install -q --no-build-isolation .) || true
   fi
   if [ -d "${ENGINES_DIR}/Hunyuan3D-2/hy3dgen/texgen/differentiable_renderer" ]; then
     (cd "${ENGINES_DIR}/Hunyuan3D-2/hy3dgen/texgen/differentiable_renderer" && (bash compile_mesh_painter.sh || python -m pip install -q --no-build-isolation .)) || true
   fi
+  python -c "import custom_rasterizer; print('PBR custom_rasterizer OK')" || echo "WARNING: custom_rasterizer not compiled (geometry + fast projection still work)"
 
   PYTHONPATH="${ENGINES_DIR}/Hunyuan3D-2:${PYTHONPATH:-}" python -c "import transformers, diffusers, timm, skimage, trimesh; assert transformers.__version__.startswith('4.'); from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline; print('Hunyuan3D-2 import OK')" || exit 1
   echo ">>> Hunyuan3D-2 ready."
