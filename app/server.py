@@ -1,7 +1,6 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
@@ -36,7 +35,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="3D Model Studio (Zero-Storage)",
     description="Personal multi-engine Image-to-3D GLB generator with auto-delete after download.",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -46,6 +45,11 @@ async def index() -> HTMLResponse:
     if not STATIC_INDEX.exists():
         raise HTTPException(status_code=404, detail="UI file not found")
     return HTMLResponse(STATIC_INDEX.read_text(encoding="utf-8"))
+
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True}
 
 
 @app.get("/api/status")
@@ -61,7 +65,7 @@ async def status():
 @app.post("/api/generate")
 async def generate(
     file: UploadFile = File(...),
-    engine: str = Form("trellis"),
+    engine: str = Form("hunyuan3d"),
     remove_bg: bool = Form(True),
     enable_texture: bool = Form(True),
     texture_size: int = Form(1024),
@@ -74,7 +78,7 @@ async def generate(
     if not eng.is_installed():
         raise HTTPException(
             status_code=400,
-            detail=f"{eng.name} is not installed on this server yet. Run scripts/setup_engines.sh {engine}.",
+            detail=f"{eng.name} is not installed on this server yet.",
         )
 
     raw_bytes = await file.read()
@@ -108,7 +112,6 @@ async def generate(
         else:
             raw_glb.replace(final_glb)
 
-        # Remove any temporary clean input artifact created during inference
         clean_tmp = job.job_dir / "_clean_input.png"
         if clean_tmp.exists():
             clean_tmp.unlink(missing_ok=True)
@@ -123,8 +126,8 @@ async def generate(
     return {
         "job_id": job.job_id,
         "engine": engine,
-        "preview_url": f"/api/preview/{job.job_id}",
-        "download_url": f"/api/download/{job.job_id}",
+        "preview_url": f"api/preview/{job.job_id}",
+        "download_url": f"api/download/{job.job_id}",
         "file_size_kb": size_kb,
         "duration_sec": elapsed,
         "input_deleted": True,

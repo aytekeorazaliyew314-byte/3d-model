@@ -8,33 +8,102 @@ from app.engines.base import Base3DEngine, GenerateOptions, clear_vram, remove_b
 
 class Hunyuan3DEngine(Base3DEngine):
     id = "hunyuan3d"
-    name = "Tencent Hunyuan3D-2.1"
-    min_vram_gb = 15
+    name = "Tencent Hunyuan3D-2"
+    min_vram_gb = 14
     supports_texture = True
     descriptions = {
-        "kk": "Өте жоғары деталь және PBR текстура. Алдымен пішінді, сосын текстураны бөлек есептейді (T4/RTX4090).",
-        "ru": "Максимальная детализация и PBR-текстуры. Последовательная выгрузка VRAM для экономии памяти.",
-        "en": "Highest geometry fidelity & PBR texture synthesis with sequential VRAM offload.",
+        "kk": "Өте жоғары деталь және PBR текстура. T4 (15GB) GPU-да автоматты түрде 2mini/low-VRAM режимінде істейді.",
+        "ru": "Высокая детализация и текстуры. На T4 (15 ГБ) автоматически использует режим 2mini/low-VRAM.",
+        "en": "High-detail geometry & textures with automatic low-VRAM (2mini) support on 15GB T4 GPUs.",
     }
 
     def __init__(self) -> None:
-        self.repo_dir = ENGINES_ROOT / "Hunyuan3D-2.1"
+        self.repo_v2 = ENGINES_ROOT / "Hunyuan3D-2"
+        self.repo_v21 = ENGINES_ROOT / "Hunyuan3D-2.1"
 
     def is_installed(self) -> bool:
-        return (self.repo_dir / "hy3dshape").exists()
+        return (self.repo_v2 / "hy3dgen").exists() or (self.repo_v21 / "hy3dshape").exists()
+
+    def _get_vram_gb(self) -> float:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        except Exception:
+            pass
+        return 0.0
 
     def generate(self, image_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
         if not self.is_installed():
             raise RuntimeError(
-                "Hunyuan3D-2.1 is not installed. Run: bash scripts/setup_engines.sh hunyuan"
+                "Hunyuan3D is not installed. Run: bash scripts/setup_engines.sh hunyuan"
             )
 
+        proc_img_path = image_path
+        if options.remove_bg:
+            proc_img_path = out_glb_path.parent / "_clean_input.png"
+            remove_background(image_path, proc_img_path)
+
+        if (self.repo_v2 / "hy3dgen").exists():
+            return self._generate_v2(proc_img_path, out_glb_path, options)
+        return self._generate_v21(proc_img_path, out_glb_path, options)
+
+    def _generate_v2(self, proc_img_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
         import torch
         from PIL import Image
 
-        shape_dir = str(self.repo_dir / "hy3dshape")
-        paint_dir = str(self.repo_dir / "hy3dpaint")
-        for p in (shape_dir, paint_dir, str(self.repo_dir)):
+        if str(self.repo_v2) not in sys.path:
+            sys.path.insert(0, str(self.repo_v2))
+
+        from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+
+        vram_gb = self._get_vram_gb()
+        pil_img = Image.open(proc_img_path).convert("RGBA")
+
+        # Use Hunyuan3D-2mini on <=17 GB GPUs (e.g. Colab T4 15 GB) to prevent OOM
+        if vram_gb <= 17.0:
+            shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                "tencent/Hunyuan3D-2mini",
+                subfolder="hunyuan3d-dit-v2-mini",
+                torch_dtype=torch.float16,
+            )
+        else:
+            shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                "tencent/Hunyuan3D-2",
+                torch_dtype=torch.float16,
+            )
+
+        mesh = shape_pipe(image=pil_img)[0]
+        del shape_pipe
+        clear_vram()
+
+        if options.enable_texture:
+            try:
+                if torch.cuda.device_count() > 1:
+                    torch.cuda.set_device(1)
+                from hy3dgen.texgen import Hunyuan3DPaintPipeline
+
+                paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
+                mesh = paint_pipe(mesh, image=pil_img)
+                del paint_pipe
+                clear_vram()
+            except Exception as tex_err:
+                print(f"[Hunyuan3D] Texture paint skipped (falling back to clean geometry): {tex_err}")
+            finally:
+                if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+                    torch.cuda.set_device(0)
+
+        mesh.export(str(out_glb_path))
+        return out_glb_path
+
+    def _generate_v21(self, proc_img_path: Path, out_glb_path: Path, options: GenerateOptions) -> Path:
+        import torch
+        from PIL import Image
+
+        shape_dir = str(self.repo_v21 / "hy3dshape")
+        paint_dir = str(self.repo_v21 / "hy3dpaint")
+        for p in (shape_dir, paint_dir, str(self.repo_v21)):
             if p not in sys.path:
                 sys.path.insert(0, p)
 
@@ -47,14 +116,7 @@ class Hunyuan3DEngine(Base3DEngine):
 
         from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
 
-        proc_img_path = image_path
-        if options.remove_bg:
-            proc_img_path = out_glb_path.parent / "_clean_input.png"
-            remove_background(image_path, proc_img_path)
-
         pil_img = Image.open(proc_img_path).convert("RGBA")
-
-        # Stage 1: Shape generation
         shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
             "tencent/Hunyuan3D-2.1",
             torch_dtype=torch.float16,
@@ -63,18 +125,16 @@ class Hunyuan3DEngine(Base3DEngine):
         mesh = shape_pipe(image=pil_img)[0]
         mesh.export(str(raw_shape_path))
 
-        # Unload shape model before texture synthesis to fit in 15–16 GB VRAM
         del shape_pipe
         clear_vram()
 
-        if not options.enable_texture or not (self.repo_dir / "hy3dpaint").exists():
+        if not options.enable_texture or not (self.repo_v21 / "hy3dpaint").exists():
             raw_shape_path.replace(out_glb_path)
             return out_glb_path
 
-        # Stage 2: PBR Texture synthesis (uses GPU 1 if multi-GPU Kaggle 2xT4 is available)
         prev_cwd = os.getcwd()
         try:
-            os.chdir(str(self.repo_dir))
+            os.chdir(str(self.repo_v21))
             if torch.cuda.device_count() > 1:
                 torch.cuda.set_device(1)
 
@@ -82,13 +142,13 @@ class Hunyuan3DEngine(Base3DEngine):
 
             tex_res = min(max(options.texture_size, 512), 768)
             conf = Hunyuan3DPaintConfig(6, tex_res)
-            ckpt = self.repo_dir / "hy3dpaint" / "ckpt" / "RealESRGAN_x4plus.pth"
+            ckpt = self.repo_v21 / "hy3dpaint" / "ckpt" / "RealESRGAN_x4plus.pth"
             if ckpt.exists():
                 conf.realesrgan_ckpt_path = str(ckpt)
             conf.multiview_cfg_path = str(
-                self.repo_dir / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml"
+                self.repo_v21 / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml"
             )
-            conf.custom_pipeline = str(self.repo_dir / "hy3dpaint" / "hunyuanpaintpbr")
+            conf.custom_pipeline = str(self.repo_v21 / "hy3dpaint" / "hunyuanpaintpbr")
 
             paint_pipe = Hunyuan3DPaintPipeline(conf)
             paint_pipe(
@@ -98,6 +158,10 @@ class Hunyuan3DEngine(Base3DEngine):
             )
             del paint_pipe
             clear_vram()
+        except Exception as tex_err:
+            print(f"[Hunyuan3D-2.1] Texture paint skipped (falling back to shape GLB): {tex_err}")
+            if raw_shape_path.exists():
+                raw_shape_path.replace(out_glb_path)
         finally:
             os.chdir(prev_cwd)
             if torch.cuda.is_available() and torch.cuda.device_count() > 1:
