@@ -1,0 +1,37 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+
+# Cloned AI 3D engines & downloaded model weights
+engines_src/
+weights/
+checkpoints/
+hf_cache/
+
+# Ephemeral / generated assets (zero-storage policy)
+tmp/
+/tmp/
+*.glb
+*.gltf
+*.obj
+*.fbx
+*.ply
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.ckpt
+*.safetensors
+*.pth
+*.bin
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
+cloudflared
