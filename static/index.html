@@ -521,13 +521,26 @@
         timerId = setInterval(renderProgress, 1000);
 
         const pollUrl = apiUrl(startData.poll_url || `api/job/${startData.job_id}`);
+        let transientErrors = 0;
         while (true) {
           await new Promise(r => setTimeout(r, 2000));
-          const pRes = await fetch(pollUrl);
+          let pRes;
+          try {
+            pRes = await fetch(pollUrl);
+          } catch (netErr) {
+            transientErrors += 1;
+            if (transientErrors >= 5) throw netErr;
+            continue;
+          }
           if (!pRes.ok) {
             const errBody = await pRes.json().catch(() => ({}));
-            throw new Error(errBody.detail || `Status check failed (${pRes.status})`);
+            if (pRes.status === 404 || transientErrors >= 4) {
+              throw new Error(errBody.detail || `Status check failed (${pRes.status})`);
+            }
+            transientErrors += 1;
+            continue;
           }
+          transientErrors = 0;
           const job = await pRes.json();
           if (job.stage) activeStage = job.stage;
           renderProgress();

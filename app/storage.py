@@ -15,6 +15,7 @@ class JobRecord:
     job_id: str
     job_dir: Path
     created_at: float = field(default_factory=time.time)
+    finished_at: Optional[float] = None
     upload_path: Optional[Path] = None
     glb_path: Optional[Path] = None
     engine: str = ""
@@ -65,6 +66,8 @@ class EphemeralJobStore:
                 return
             if status is not None:
                 rec.status = status
+                if status in ("ready", "error") and rec.finished_at is None:
+                    rec.finished_at = time.time()
             if stage is not None:
                 rec.stage = stage
             if message is not None:
@@ -117,6 +120,8 @@ class EphemeralJobStore:
                 rec.glb_path = glb_path
                 rec.status = "ready"
                 rec.stage = "ready"
+                if rec.finished_at is None:
+                    rec.finished_at = time.time()
 
     def get_glb_path(self, job_id: str) -> Optional[Path]:
         with self._lock:
@@ -137,21 +142,30 @@ class EphemeralJobStore:
         now = time.time()
         expired_ids = []
         with self._lock:
+            active_ids = set(self._jobs.keys())
             for jid, rec in self._jobs.items():
-                ttl = 120 if rec.status == "error" else self.ttl_seconds
-                if now - rec.created_at > ttl:
-                    expired_ids.append(jid)
+                # Never expire active jobs while downloading/generating
+                if rec.status in ("queued", "running"):
+                    continue
+                if rec.status == "error" and rec.finished_at is not None:
+                    if now - rec.finished_at > 300:
+                        expired_ids.append(jid)
+                elif rec.status == "ready" and rec.finished_at is not None:
+                    ready_ttl = max(self.ttl_seconds, 1800)
+                    if now - rec.finished_at > ready_ttl:
+                        expired_ids.append(jid)
         removed = 0
         for jid in expired_ids:
             if self.delete_job(jid):
                 removed += 1
 
+        # Clean orphaned folders left on disk outside active memory registry
         if self.root_dir.exists():
             for child in self.root_dir.iterdir():
-                if child.is_dir():
+                if child.is_dir() and child.name not in active_ids:
                     try:
                         age = now - child.stat().st_mtime
-                        if age > self.ttl_seconds:
+                        if age > max(self.ttl_seconds, 1800):
                             shutil.rmtree(child, ignore_errors=True)
                             removed += 1
                     except OSError:

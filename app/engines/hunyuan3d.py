@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from pathlib import Path
 
 from app.config import ENGINES_ROOT
@@ -24,9 +25,9 @@ class Hunyuan3DEngine(Base3DEngine):
     min_vram_gb = 14
     supports_texture = True
     descriptions = {
-        "kk": "Өте жоғары деталь және PBR текстура. T4 (15GB) GPU-да автоматты түрде 2mini/low-VRAM режимінде істейді.",
-        "ru": "Высокая детализация и текстуры. На T4 (15 ГБ) автоматически использует режим 2mini/low-VRAM.",
-        "en": "High-detail geometry & textures with automatic low-VRAM (2mini) support on 15GB T4 GPUs.",
+        "kk": "Өте жоғары деталь және PBR текстура. T4 (15GB) GPU-да жылдам 2mini-turbo режимінде істейді.",
+        "ru": "Высокая детализация и текстуры. На T4 (15 ГБ) работает в быстром режиме 2mini-turbo.",
+        "en": "High-detail geometry & textures with fast 2mini-turbo mode on 15GB T4 GPUs.",
     }
 
     def __init__(self) -> None:
@@ -84,35 +85,72 @@ class Hunyuan3DEngine(Base3DEngine):
         from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
 
         vram_gb = self._get_vram_gb()
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         pil_img = Image.open(proc_img_path).convert("RGBA")
 
+        t_load = time.time()
         _emit(
             progress_cb,
             "loading_model",
             "Downloading / loading Hunyuan3D shape model (first run takes 2-5 min)...",
         )
+        is_turbo = False
         if vram_gb <= 17.0:
-            shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-                "tencent/Hunyuan3D-2mini",
-                subfolder="hunyuan3d-dit-v2-mini",
-                torch_dtype=torch.float16,
-            )
+            try:
+                shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                    "tencent/Hunyuan3D-2mini",
+                    subfolder="hunyuan3d-dit-v2-mini-turbo",
+                    variant="fp16",
+                    device=device,
+                )
+                is_turbo = True
+            except Exception as turbo_err:
+                print(
+                    f"[Hunyuan3D] Turbo variant fallback to 2mini ({turbo_err})",
+                    flush=True,
+                )
+                shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                    "tencent/Hunyuan3D-2mini",
+                    subfolder="hunyuan3d-dit-v2-mini",
+                    use_safetensors=True,
+                    torch_dtype=torch.float16,
+                    device=device,
+                )
         else:
             shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
                 "tencent/Hunyuan3D-2",
                 torch_dtype=torch.float16,
+                device=device,
             )
 
+        if hasattr(shape_pipe, "to") and torch.cuda.is_available():
+            try:
+                shape_pipe.to(device)
+            except Exception:
+                pass
+        print(f"[Hunyuan3D] Shape model loaded in {time.time() - t_load:.1f}s (device={device}, turbo={is_turbo})", flush=True)
+
+        t_shape = time.time()
         _emit(progress_cb, "generating_shape", "Generating 3D geometry mesh...")
+        steps = 8 if is_turbo else 20
         try:
-            mesh = shape_pipe(image=pil_img, num_inference_steps=20)[0]
+            mesh = shape_pipe(
+                image=pil_img,
+                num_inference_steps=steps,
+                octree_resolution=256,
+            )[0]
         except TypeError:
-            mesh = shape_pipe(image=pil_img)[0]
+            try:
+                mesh = shape_pipe(image=pil_img, num_inference_steps=steps)[0]
+            except TypeError:
+                mesh = shape_pipe(image=pil_img)[0]
+        print(f"[Hunyuan3D] Shape generated in {time.time() - t_shape:.1f}s", flush=True)
 
         del shape_pipe
         clear_vram()
 
         if options.enable_texture:
+            t_tex = time.time()
             try:
                 _emit(
                     progress_cb,
@@ -127,9 +165,10 @@ class Hunyuan3DEngine(Base3DEngine):
                 mesh = paint_pipe(mesh, image=pil_img)
                 del paint_pipe
                 clear_vram()
+                print(f"[Hunyuan3D] Texture painted in {time.time() - t_tex:.1f}s", flush=True)
             except Exception as tex_err:
                 print(
-                    f"[Hunyuan3D] Texture paint skipped (falling back to clean geometry): {tex_err}",
+                    f"[Hunyuan3D] Texture paint skipped after {time.time() - t_tex:.1f}s (falling back to clean geometry): {tex_err}",
                     flush=True,
                 )
             finally:
@@ -164,16 +203,23 @@ class Hunyuan3DEngine(Base3DEngine):
 
         from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
 
+        device = "cuda" if torch.cuda.is_available() else "cpu"
         pil_img = Image.open(proc_img_path).convert("RGBA")
+        t_load = time.time()
         _emit(progress_cb, "loading_model", "Loading Hunyuan3D-2.1 shape model...")
         shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
             "tencent/Hunyuan3D-2.1",
             torch_dtype=torch.float16,
+            device=device,
         )
+        print(f"[Hunyuan3D-2.1] Shape model loaded in {time.time() - t_load:.1f}s", flush=True)
+
         raw_shape_path = out_glb_path.parent / "_shape_only.glb"
+        t_shape = time.time()
         _emit(progress_cb, "generating_shape", "Generating 3D geometry mesh...")
         mesh = shape_pipe(image=pil_img)[0]
         mesh.export(str(raw_shape_path))
+        print(f"[Hunyuan3D-2.1] Shape generated in {time.time() - t_shape:.1f}s", flush=True)
 
         del shape_pipe
         clear_vram()
@@ -183,6 +229,7 @@ class Hunyuan3DEngine(Base3DEngine):
             return out_glb_path
 
         prev_cwd = os.getcwd()
+        t_tex = time.time()
         try:
             _emit(progress_cb, "generating_texture", "Synthesizing PBR textures...")
             os.chdir(str(self.repo_v21))
@@ -209,9 +256,10 @@ class Hunyuan3DEngine(Base3DEngine):
             )
             del paint_pipe
             clear_vram()
+            print(f"[Hunyuan3D-2.1] Texture painted in {time.time() - t_tex:.1f}s", flush=True)
         except Exception as tex_err:
             print(
-                f"[Hunyuan3D-2.1] Texture paint skipped (falling back to shape GLB): {tex_err}",
+                f"[Hunyuan3D-2.1] Texture paint skipped after {time.time() - t_tex:.1f}s (falling back to shape GLB): {tex_err}",
                 flush=True,
             )
             if raw_shape_path.exists():
